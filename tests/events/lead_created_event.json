@@ -1,0 +1,19 @@
+{
+  "version": "0",
+  "id": "test-event-001",
+  "detail-type": "LeadCreated",
+  "source": "leads.service",
+  "account": "123456789012",
+  "time": "2026-05-29T12:31:43Z",
+  "region": "ap-south-1",
+  "resources": [],
+  "detail": {
+    "company": "WH",
+    "LeadId": "L-20260526-000002",
+    "date": "2026-05-29",
+    "budget": 150000,
+    "pax": 2,
+    "destination": "Maldives",
+    "status": "LeadCreate"
+  }
+}

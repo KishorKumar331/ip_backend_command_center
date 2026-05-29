@@ -1,0 +1,450 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ip_backend_command_center
+  System-owner intelligence pipeline — read and manage all platform data.
+  Zero scans. GSI-only queries. EventBridge-driven analytics.
+
+# ─────────────────────────────────────────────────────────────────
+# Globals — applied to every Lambda function
+# ─────────────────────────────────────────────────────────────────
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Layers:
+      - !Ref SharedLayer
+    Environment:
+      Variables:
+        LEADS_TABLE:            Leads
+        COMPANY_TABLE:          company
+        APPUSERS_TABLE:         AppUsers
+        PDF_DESIGN_TABLE:       pdf-design
+        IP_LEAD_COUNTER_TABLE:  ip_lead_counter
+        IP_ANALYTICS_TABLE:     ip_analytics
+        COGNITO_USER_POOL_ID:   ap-south-1_1ROq40VEI
+
+Resources:
+
+  # ───────────────────────────────────────────────────────────────
+  # SHARED LAYER
+  # ───────────────────────────────────────────────────────────────
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: ip-shared-layer
+      Description: dynamo_client, cognito_client, response, patch_builder
+      ContentUri: layer/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Delete
+
+  # ───────────────────────────────────────────────────────────────
+  # IAM MANAGED POLICY  (attached to every function)
+  # No DeleteItem. No PutItem on main app tables. No Scan anywhere.
+  # ───────────────────────────────────────────────────────────────
+  LambdaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: ip-backend-lambda-policy
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+
+          # Main app tables — Query + GetItem + UpdateItem only
+          - Sid: MainAppTablesRead
+            Effect: Allow
+            Action:
+              - dynamodb:Query
+              - dynamodb:GetItem
+              - dynamodb:UpdateItem
+            Resource:
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/Leads"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/Leads/index/*"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/company"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/company/index/*"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/AppUsers"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/AppUsers/index/*"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/pdf-design"
+              - !Sub "arn:aws:dynamodb:ap-south-1:${AWS::AccountId}:table/pdf-design/index/*"
+
+          # Our own tables — full read/write (we own these)
+          - Sid: OwnedTablesFullAccess
+            Effect: Allow
+            Action:
+              - dynamodb:Query
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+            Resource:
+              - !GetAtt IPLeadCounterTable.Arn
+              - !Sub "${IPLeadCounterTable.Arn}/index/*"
+              - !GetAtt IPAnalyticsTable.Arn
+              - !Sub "${IPAnalyticsTable.Arn}/index/*"
+
+          # Cognito — read only
+          - Sid: CognitoReadOnly
+            Effect: Allow
+            Action:
+              - cognito-idp:ListUsers
+              - cognito-idp:DescribeUserPool
+            Resource:
+              - !Sub "arn:aws:cognito-idp:ap-south-1:${AWS::AccountId}:userpool/ap-south-1_1ROq40VEI"
+
+  # ───────────────────────────────────────────────────────────────
+  # API GATEWAY
+  # ───────────────────────────────────────────────────────────────
+  CommandCenterApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Description: ip_backend_command_center admin API
+      Auth:
+        ApiKeyRequired: true
+
+  # API Key — value retrievable from AWS Console > API Gateway > API Keys
+  AdminApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    DependsOn: CommandCenterApiProdStage
+    Properties:
+      Name: ip-backend-admin-key
+      Description: System owner access key for ip_backend_command_center
+      Enabled: true
+
+  # Usage Plan — links API Key to the API stage
+  AdminUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: CommandCenterApiProdStage
+    Properties:
+      UsagePlanName: ip-backend-usage-plan
+      Description: ip_backend_command_center usage plan
+      ApiStages:
+        - ApiId: !Ref CommandCenterApi
+          Stage: prod
+      Throttle:
+        BurstLimit: 200
+        RateLimit: 100
+
+  # Link Key → Plan
+  AdminUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId:       !Ref AdminApiKey
+      KeyType:     API_KEY
+      UsagePlanId: !Ref AdminUsagePlan
+
+  # ───────────────────────────────────────────────────────────────
+  # DYNAMODB TABLES  (owned by this SAM)
+  # ───────────────────────────────────────────────────────────────
+
+  # ip_lead_counter
+  # PK: entity (company code | "global")
+  # SK: date   ("2026-05-29")
+  # GSI DateEntityGSI: PK=date, SK=entity  → "all companies for today" in one query
+  IPLeadCounterTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ip_lead_counter
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: entity
+          AttributeType: S
+        - AttributeName: date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: entity
+          KeyType: HASH
+        - AttributeName: date
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: DateEntityGSI
+          KeySchema:
+            - AttributeName: date
+              KeyType: HASH
+            - AttributeName: entity
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ip_analytics
+  # PK: stat_type ("funnel" | "destinations" | "subscription")
+  # SK: entity    ("global" | company_code)
+  # GSI AccountHealthGSI: PK=account_health, SK=entity  → "all dead accounts" in one query
+  IPAnalyticsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ip_analytics
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: stat_type
+          AttributeType: S
+        - AttributeName: entity
+          AttributeType: S
+        - AttributeName: account_health
+          AttributeType: S
+      KeySchema:
+        - AttributeName: stat_type
+          KeyType: HASH
+        - AttributeName: entity
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: AccountHealthGSI
+          KeySchema:
+            - AttributeName: account_health
+              KeyType: HASH
+            - AttributeName: entity
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ───────────────────────────────────────────────────────────────
+  # LAMBDA FUNCTIONS
+  # ───────────────────────────────────────────────────────────────
+
+  # GET /dashboard
+  DashboardFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-dashboard
+      CodeUri:       src/dashboard/
+      Handler:       handler.lambda_handler
+      Description:   Platform overview — all counts from GSIs + ip_lead_counter + ip_analytics
+      MemorySize:    256
+      Timeout:       10
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        GetDashboard:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path:      /dashboard
+            Method:    GET
+
+  # /companies  /users  /cognito
+  EntitiesFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-entities
+      CodeUri:       src/entities/
+      Handler:       handler.lambda_handler
+      Description:   Companies + AppUsers + Cognito — read and patch
+      MemorySize:    256
+      Timeout:       15
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        GetCompanies:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /companies
+            Method: GET
+        GetCompany:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /companies/{company}
+            Method: GET
+        PatchCompany:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /companies/{company}
+            Method: PATCH
+        GetUsers:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /users
+            Method: GET
+        GetUser:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /users/{email}
+            Method: GET
+        PatchUser:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /users/{email}
+            Method: PATCH
+        GetCognitoUsers:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /cognito/users
+            Method: GET
+
+  # /leads
+  LeadsFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-leads
+      CodeUri:       src/leads/
+      Handler:       handler.lambda_handler
+      Description:   Leads — GSI queries + ip_lead_counter reads + open patch
+      MemorySize:    256
+      Timeout:       15
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        GetLeads:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /leads
+            Method: GET
+        GetLeadsToday:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /leads/today
+            Method: GET
+        GetLeadsFunnel:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /leads/funnel
+            Method: GET
+        PatchLead:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /leads/{company}/{lead_id}
+            Method: PATCH
+
+  # /analytics
+  AnalyticsFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-analytics
+      CodeUri:       src/analytics/
+      Handler:       handler.lambda_handler
+      Description:   Analytics — reads ip_analytics + live ExpirationGSI queries
+      MemorySize:    256
+      Timeout:       15
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        ExpiryWatch:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/expiry-watch
+            Method: GET
+        DeadAccounts:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/dead-accounts
+            Method: GET
+        Conversion:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/conversion
+            Method: GET
+        Destinations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/destinations
+            Method: GET
+        UpcomingTravel:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/upcoming-travel
+            Method: GET
+        PipelineValue:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /analytics/pipeline-value
+            Method: GET
+
+  # /marketplace
+  MarketplaceFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-marketplace
+      CodeUri:       src/marketplace/
+      Handler:       handler.lambda_handler
+      Description:   Marketplace — DesignTypeGSI + DesignOwnerGSI + open patch
+      MemorySize:    128
+      Timeout:       10
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        GetMarketplace:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /marketplace
+            Method: GET
+        GetDesign:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /marketplace/{name}
+            Method: GET
+        PatchDesign:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommandCenterApi
+            Path: /marketplace/{name}
+            Method: PATCH
+
+  # EventBridge trigger — LeadCreated + LeadUpdated → ip_lead_counter + ip_analytics
+  IPCounterHandlerFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:  ip-backend-counter-handler
+      CodeUri:       src/ip_counter_handler/
+      Handler:       handler.lambda_handler
+      Description:   EventBridge consumer — updates ip_lead_counter and ip_analytics on lead events
+      MemorySize:    128
+      Timeout:       30
+      Policies:
+        - !Ref LambdaPolicy
+      Events:
+        LeadEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: default
+            Pattern:
+              source:
+                - leads.service
+              detail-type:
+                - LeadCreated
+                - LeadUpdated
+
+# ───────────────────────────────────────────────────────────────
+# OUTPUTS
+# ───────────────────────────────────────────────────────────────
+Outputs:
+
+  ApiEndpoint:
+    Description: API Gateway base URL
+    Value: !Sub "https://${CommandCenterApi}.execute-api.ap-south-1.amazonaws.com/prod"
+
+  ApiKeyId:
+    Description: >
+      API Key ID — get the actual key value from:
+      AWS Console > API Gateway > API Keys > ip-backend-admin-key > Show
+    Value: !Ref AdminApiKey
+
+  IPLeadCounterTable:
+    Description: ip_lead_counter table name
+    Value: !Ref IPLeadCounterTable
+
+  IPAnalyticsTable:
+    Description: ip_analytics table name
+    Value: !Ref IPAnalyticsTable
+
+  DashboardEndpoint:
+    Description: Dashboard endpoint
+    Value: !Sub "https://${CommandCenterApi}.execute-api.ap-south-1.amazonaws.com/prod/dashboard"

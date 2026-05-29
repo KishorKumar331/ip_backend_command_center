@@ -1,0 +1,10 @@
+{
+  "httpMethod": "GET",
+  "path": "/dashboard",
+  "pathParameters": null,
+  "queryStringParameters": null,
+  "headers": {
+    "x-api-key": "test-key"
+  },
+  "body": null
+}

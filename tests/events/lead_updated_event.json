@@ -1,0 +1,18 @@
+{
+  "version": "0",
+  "id": "test-event-002",
+  "detail-type": "LeadUpdated",
+  "source": "leads.service",
+  "account": "123456789012",
+  "time": "2026-05-29T14:00:00Z",
+  "region": "ap-south-1",
+  "resources": [],
+  "detail": {
+    "company": "WH",
+    "LeadId": "L-20260526-000002",
+    "date": "2026-05-29",
+    "new_status": "Converted",
+    "destination": "Maldives",
+    "budget": 150000
+  }
+}
